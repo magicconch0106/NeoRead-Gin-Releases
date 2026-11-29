@@ -15,12 +15,10 @@ jobs:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       GH_REPO: ${{ github.repository }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - name: Reassemble, verify SHA-256, publish GitHub Release, and clean staging branch
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+      - name: Reassemble installers and verify SHA-256
         run: |
-          set -euo pipefail
-          TAG="${GITHUB_REF_NAME#staging/}"
-          VERSION="${TAG#v}"
+          set -euxo pipefail
           mkdir -p out
           cp payload/SHA256SUMS.txt out/SHA256SUMS.txt
           for first_part in payload/*.part000; do
@@ -29,27 +27,63 @@ jobs:
             filename="$(basename "$prefix")"
             cat "${prefix}".part* > "out/${filename}"
           done
+          ls -lh out/
           (
             cd out
             sha256sum -c SHA256SUMS.txt
           )
-          NOTES_ARG=()
-          if [ -f payload/release-notes.md ]; then
-            NOTES_ARG=(--notes-file payload/release-notes.md)
-          else
-            NOTES_ARG=(--notes "NeoRead ${VERSION}")
-          fi
-          # Create tag & release on main so deleting staging branch keeps the tag cleanly
-          MAIN_SHA="$(git rev-parse origin/main 2>/dev/null || git rev-parse HEAD)"
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release edit "$TAG" --title "NeoRead ${VERSION}" "${NOTES_ARG[@]}" --latest
-          else
-            gh release create "$TAG" --target "$MAIN_SHA" --title "NeoRead ${VERSION}" "${NOTES_ARG[@]}" --latest
-          fi
-          INSTALLERS=()
-          for f in out/NeoRead-*; do
-            [ -e "$f" ] && INSTALLERS+=("$f")
-          done
-          gh release upload "$TAG" "${INSTALLERS[@]}" --clobber
+      - name: Create or update GitHub Release via REST API
+        run: |
+          set -euxo pipefail
+          TAG="${GITHUB_REF_NAME#staging/}"
+          VERSION="${TAG#v}"
+          export TAG VERSION
+          node -e '
+            const fs = require("node:fs");
+            const tag = process.env.TAG;
+            const version = process.env.VERSION;
+            const repo = process.env.GH_REPO;
+            const token = process.env.GH_TOKEN;
+            const body = fs.existsSync("payload/release-notes.md")
+              ? fs.readFileSync("payload/release-notes.md", "utf8")
+              : `NeoRead ${version}`;
+            const headers = {
+              "Authorization": `Bearer ${token}`,
+              "Accept": "application/vnd.github+json",
+              "X-GitHub-Api-Version": "2022-11-28",
+              "Content-Type": "application/json",
+              "User-Agent": "neoread-gin-release-publisher",
+            };
+            (async () => {
+              const existing = await fetch(`https://api.github.com/repos/${repo}/releases/tags/${encodeURIComponent(tag)}`, { headers });
+              const payload = {
+                tag_name: tag,
+                target_commitish: "main",
+                name: `NeoRead ${version}`,
+                body,
+                draft: false,
+                prerelease: false,
+                make_latest: "true",
+              };
+              const url = existing.status === 200
+                ? `https://api.github.com/repos/${repo}/releases/${(await existing.json()).id}`
+                : `https://api.github.com/repos/${repo}/releases`;
+              const method = existing.status === 200 ? "PATCH" : "POST";
+              const res = await fetch(url, { method, headers, body: JSON.stringify(payload) });
+              const text = await res.text();
+              if (!res.ok) {
+                console.error("GitHub Release API failed:", res.status, text);
+                process.exit(1);
+              }
+              console.log("Release ready:", JSON.parse(text).html_url);
+            })();
+          '
+      - name: Upload verified installers and SHA256SUMS.txt
+        run: |
+          set -euxo pipefail
+          TAG="${GITHUB_REF_NAME#staging/}"
+          gh release upload "$TAG" out/NeoRead-* --clobber
           gh release upload "$TAG" out/SHA256SUMS.txt --clobber
+      - name: Delete temporary staging branch
+        run: |
           git push origin --delete "${GITHUB_REF_NAME}" || true
