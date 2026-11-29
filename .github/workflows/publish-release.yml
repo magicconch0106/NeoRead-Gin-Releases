@@ -1,0 +1,55 @@
+name: Publish Staged Release
+
+on:
+  push:
+    branches:
+      - "staging/v*"
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Reassemble, verify SHA-256, publish GitHub Release, and clean staging branch
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME#staging/}"
+          VERSION="${TAG#v}"
+          mkdir -p out
+          cp payload/SHA256SUMS.txt out/SHA256SUMS.txt
+          for first_part in payload/*.part000; do
+            [ -e "$first_part" ] || continue
+            prefix="${first_part%.part000}"
+            filename="$(basename "$prefix")"
+            cat "${prefix}".part* > "out/${filename}"
+          done
+          (
+            cd out
+            sha256sum -c SHA256SUMS.txt
+          )
+          NOTES_ARG=()
+          if [ -f payload/release-notes.md ]; then
+            NOTES_ARG=(--notes-file payload/release-notes.md)
+          else
+            NOTES_ARG=(--notes "NeoRead ${VERSION}")
+          fi
+          # Create tag & release on main so deleting staging branch keeps the tag cleanly
+          MAIN_SHA="$(git rev-parse origin/main 2>/dev/null || git rev-parse HEAD)"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --title "NeoRead ${VERSION}" "${NOTES_ARG[@]}" --latest
+          else
+            gh release create "$TAG" --target "$MAIN_SHA" --title "NeoRead ${VERSION}" "${NOTES_ARG[@]}" --latest
+          fi
+          INSTALLERS=()
+          for f in out/NeoRead-*; do
+            [ -e "$f" ] && INSTALLERS+=("$f")
+          done
+          gh release upload "$TAG" "${INSTALLERS[@]}" --clobber
+          gh release upload "$TAG" out/SHA256SUMS.txt --clobber
+          git push origin --delete "${GITHUB_REF_NAME}" || true
